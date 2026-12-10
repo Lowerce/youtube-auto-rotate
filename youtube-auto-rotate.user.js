@@ -1,0 +1,638 @@
+// ==UserScript==
+// @name         YouTube Auto Rotate
+// @name:zh-CN   YouTube 自动转正视频
+// @namespace    urn:userscript:youtube-auto-rotate
+// @version      0.2.1
+// @description  Correct sideways YouTube videos with on-device face detection. Supports manual rotation during playback.
+// @description:zh-CN 在浏览器本地识别侧躺画面，自动转正，也可临时手动旋转。
+// @license      MIT
+// @match        https://www.youtube.com/*
+// @run-at       document-idle
+// @noframes
+// @sandbox      DOM
+// @grant        GM_addStyle
+// @grant        GM_getResourceURL
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @resource     faceCascade https://raw.githubusercontent.com/nenadmarkus/pico/c2e81f9d23cc11d1a612fd21e4f9de0921a5d0d9/rnt/cascades/facefinder#sha256=d8014993e7298c7b1865d1f8b855d6dbf4ec5c808bf879e2091ab6837abf90cd
+// ==/UserScript==
+
+(() => {
+  "use strict";
+
+  const ANGLES = [0, 90, -90, 180];
+  const QUICK_SCAN = {size: 256, spacing: 0.45, frames: 5, confirmations: 2};
+  const DEEP_SCAN = {size: 384, spacing: 0.65, frames: 6, confirmations: 3};
+  const MIN_SCORE = 5;
+  const MIN_GAP = 3;
+  const AUTO_SETTING = "auto-detect";
+  let autoEnabled = GM_getValue(AUTO_SETTING, true);
+  const labels = /^zh\b/i.test(navigator.language) ? {
+    menu: "转正",
+    left: "向左转 90°",
+    right: "向右转 90°",
+    flip: "旋转 180°",
+    original: "原始方向",
+    retry: "深度检测当前视频",
+    autoOn: "自动检测：开",
+    autoOff: "自动检测：关",
+    manualMode: "自动检测已关闭",
+    waiting: "等待播放",
+    scanning: "正在检测画面朝向…",
+    manual: "已手动设置方向",
+    corrected: "已自动转正",
+    upright: "画面已正立",
+    uncertain: "未确定朝向，可手动旋转或深度检测",
+    unavailable: "自动检测不可用，可手动旋转",
+  } : {
+    menu: "Rotate",
+    left: "Rotate left 90°",
+    right: "Rotate right 90°",
+    flip: "Rotate 180°",
+    original: "Original orientation",
+    retry: "Scan this video in depth",
+    autoOn: "Auto-detection: on",
+    autoOff: "Auto-detection: off",
+    manualMode: "Auto-detection is off",
+    waiting: "Waiting for playback",
+    scanning: "Checking video orientation…",
+    manual: "Orientation set for this playback",
+    corrected: "Orientation corrected",
+    upright: "Video is already upright",
+    uncertain: "Orientation unclear. Rotate manually or run an in-depth scan.",
+    unavailable: "Auto-detection unavailable. You can rotate manually.",
+  };
+
+  GM_addStyle(`
+    .html5-video-player:not(.ad-showing):not(.ad-interrupting)
+      video.html5-main-video[data-yt-auto-rotate] {
+      transform: rotate(var(--yt-auto-rotate-angle)) scale(var(--yt-auto-rotate-scale)) !important;
+      transform-origin: center !important;
+    }
+    .html5-video-player > .yt-auto-rotate-menu {
+      position: absolute; z-index: 60; top: 8px; left: 8px; color: #fff;
+      font: 13px/1.4 system-ui, sans-serif; text-align: start;
+    }
+    .html5-video-player.ad-showing > .yt-auto-rotate-menu,
+    .html5-video-player.ad-interrupting > .yt-auto-rotate-menu,
+    .html5-video-player.ytp-player-minimized > .yt-auto-rotate-menu {
+      display: none;
+    }
+    .yt-auto-rotate-menu > summary {
+      list-style: none; cursor: pointer; width: max-content; padding: 5px 9px;
+      border-radius: 6px; background: #161616e8; user-select: none;
+    }
+    .yt-auto-rotate-menu > summary::-webkit-details-marker { display: none; }
+    .yt-auto-rotate-menu > div {
+      max-width: min(250px, 75vw); padding: 5px; margin-top: 3px;
+      border-radius: 6px; background: #161616f5;
+    }
+    .yt-auto-rotate-menu output { display: block; padding: 5px 8px; color: #ddd; }
+    .yt-auto-rotate-menu button {
+      display: block; padding: 6px 8px; width: 100%; color: inherit;
+      background: transparent; border: 0; border-radius: 4px;
+      cursor: pointer; font: inherit; text-align: inherit;
+    }
+    .yt-auto-rotate-menu button:hover,
+    .yt-auto-rotate-menu button:focus-visible { background: #424242; }
+  `);
+
+/*
+ * Copyright (c) Nenad Markuš and pico.js contributors.
+ * Source: https://github.com/nenadmarkus/picojs
+ * Runtime reference: https://nenadmarkus.com/p/picojs-intro/demo/pico.js
+ * Kept inline because the upstream demo uses implicit globals. This adaptation
+ * keeps the detector scoped to the userscript and omits its frame-history helper.
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+const pico = {};
+
+pico.unpack_cascade = function(bytes)
+{
+	//
+	const dview = new DataView(new ArrayBuffer(4));
+	/*
+		we skip the first 8 bytes of the cascade file
+		(cascade version number and some data used during the learning process)
+	*/
+	let p = 8;
+	/*
+		read the depth (size) of each tree first: a 32-bit signed integer
+	*/
+	dview.setUint8(0, bytes[p+0]), dview.setUint8(1, bytes[p+1]), dview.setUint8(2, bytes[p+2]), dview.setUint8(3, bytes[p+3]);
+	const tdepth = dview.getInt32(0, true);
+	p = p + 4
+	/*
+		next, read the number of trees in the cascade: another 32-bit signed integer
+	*/
+	dview.setUint8(0, bytes[p+0]), dview.setUint8(1, bytes[p+1]), dview.setUint8(2, bytes[p+2]), dview.setUint8(3, bytes[p+3]);
+	const ntrees = dview.getInt32(0, true);
+	p = p + 4
+	/*
+		read the actual trees and cascade thresholds
+	*/
+	const tcodes_ls = [];
+	const tpreds_ls = [];
+	const thresh_ls = [];
+	for(let t=0; t<ntrees; ++t)
+	{
+		// read the binary tests placed in internal tree nodes
+		Array.prototype.push.apply(tcodes_ls, [0, 0, 0, 0]);
+		Array.prototype.push.apply(tcodes_ls, bytes.slice(p, p+4*Math.pow(2, tdepth)-4));
+		p = p + 4*Math.pow(2, tdepth)-4;
+		// read the prediction in the leaf nodes of the tree
+		for(let i=0; i<Math.pow(2, tdepth); ++i)
+		{
+			dview.setUint8(0, bytes[p+0]), dview.setUint8(1, bytes[p+1]), dview.setUint8(2, bytes[p+2]), dview.setUint8(3, bytes[p+3]);
+			tpreds_ls.push(dview.getFloat32(0, true));
+			p = p + 4;
+		}
+		// read the threshold
+		dview.setUint8(0, bytes[p+0]), dview.setUint8(1, bytes[p+1]), dview.setUint8(2, bytes[p+2]), dview.setUint8(3, bytes[p+3]);
+		thresh_ls.push(dview.getFloat32(0, true));
+		p = p + 4;
+	}
+	const tcodes = new Int8Array(tcodes_ls);
+	const tpreds = new Float32Array(tpreds_ls);
+	const thresh = new Float32Array(thresh_ls);
+	/*
+		construct the classification function from the read data
+	*/
+	const leavesPerTree = 2 ** tdepth;
+	function classify_region(r, c, s, pixels, ldim)
+	{
+		 r = 256*r;
+		 c = 256*c;
+		 let root = 0;
+		 let o = 0.0;
+
+		 for(let i=0; i<ntrees; ++i)
+		 {
+			let idx = 1;
+			for (let depth = 0; depth < tdepth; depth++) {
+				const offset = root + 4 * idx;
+				const firstRow = (r + tcodes[offset] * s) >> 8;
+				const firstColumn = (c + tcodes[offset + 1] * s) >> 8;
+				const secondRow = (r + tcodes[offset + 2] * s) >> 8;
+				const secondColumn = (c + tcodes[offset + 3] * s) >> 8;
+				idx = 2 * idx + (pixels[firstRow * ldim + firstColumn] <=
+					pixels[secondRow * ldim + secondColumn]);
+			}
+
+			 o = o + tpreds[leavesPerTree*i + idx-leavesPerTree];
+
+			 if(o<=thresh[i])
+				 return -1;
+
+			 root += 4*leavesPerTree;
+		}
+		return o - thresh[ntrees-1];
+	}
+	/*
+		we're done
+	*/
+	return classify_region;
+}
+
+pico.run_cascade = function(image, classify_region, params)
+{
+	const pixels = image.pixels;
+	const nrows = image.nrows;
+	const ncols = image.ncols;
+	const ldim = image.ldim;
+
+	const shiftfactor = params.shiftfactor;
+	const minsize = params.minsize;
+	const maxsize = params.maxsize;
+	const scalefactor = params.scalefactor;
+
+	let scale = minsize;
+	const detections = [];
+
+	while(scale<=maxsize)
+	{
+		const step = Math.max(shiftfactor*scale, 1) >> 0; // '>>0' transforms this number to int
+		const offset = (scale/2 + 1) >> 0;
+
+		for(let r=offset; r<=nrows-offset; r+=step)
+			for(let c=offset; c<=ncols-offset; c+=step)
+			{
+				const q = classify_region(r, c, scale, pixels, ldim);
+				if (q > 0.0)
+					detections.push([r, c, scale, q]);
+			}
+
+		scale = scale*scalefactor;
+	}
+
+    return detections;
+}
+
+pico.cluster_detections = function(dets, iouthreshold)
+{
+	/*
+		sort detections by their score
+	*/
+	dets = dets.sort(function(a, b) {
+		return b[3] - a[3];
+	});
+	/*
+		this helper function calculates the intersection over union for two detections
+	*/
+	function calculate_iou(det1, det2)
+	{
+		// unpack the position and size of each detection
+		const r1=det1[0], c1=det1[1], s1=det1[2];
+		const r2=det2[0], c2=det2[1], s2=det2[2];
+		// calculate detection overlap in each dimension
+		const overr = Math.max(0, Math.min(r1+s1/2, r2+s2/2) - Math.max(r1-s1/2, r2-s2/2));
+		const overc = Math.max(0, Math.min(c1+s1/2, c2+s2/2) - Math.max(c1-s1/2, c2-s2/2));
+		// calculate and return IoU
+		return overr*overc/(s1*s1+s2*s2-overr*overc);
+	}
+	/*
+		do clustering through non-maximum suppression
+	*/
+	const assignments = new Array(dets.length).fill(0);
+	const clusters = [];
+	for(let i=0; i<dets.length; ++i)
+	{
+		// is this detection assigned to a cluster?
+		if(assignments[i]==0)
+		{
+			// it is not:
+			// now we make a cluster out of it and see whether some other detections belong to it
+			let r=0.0, c=0.0, s=0.0, q=0.0, n=0;
+			for(let j=i; j<dets.length; ++j)
+				if(calculate_iou(dets[i], dets[j])>iouthreshold)
+				{
+					assignments[j] = 1;
+					r = r + dets[j][0];
+					c = c + dets[j][1];
+					s = s + dets[j][2];
+					q = q + dets[j][3];
+					n = n + 1;
+				}
+			// make a cluster representative
+			clusters.push([r/n, c/n, s/n, q]);
+		}
+	}
+
+	return clusters;
+}
+
+  let detectFace;
+  let active;
+
+  function loadDetector() {
+    if (!detectFace) {
+      const resource = GM_getResourceURL("faceCascade", false);
+      if (!resource || !/^data:[^,]*;base64,/i.test(resource)) {
+        throw new Error("Face detector weights unavailable");
+      }
+      const bytes = Uint8Array.from(atob(resource.slice(resource.indexOf(",") + 1)),
+        char => char.charCodeAt(0));
+      if (bytes.length !== 239632) throw new Error("Unexpected face detector data");
+      detectFace = pico.unpack_cascade(bytes);
+    }
+    return detectFace;
+  }
+
+  function captureFrame(canvas, video, size) {
+    const scale = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  }
+
+  function faceScore(frame, input, angle, detector) {
+    const swapsAxes = Math.abs(angle) === 90;
+    input.width = swapsAxes ? frame.height : frame.width;
+    input.height = swapsAxes ? frame.width : frame.height;
+    const context = input.getContext("2d", {willReadFrequently: true});
+    context.translate(input.width / 2, input.height / 2);
+    context.rotate(angle * Math.PI / 180);
+    context.drawImage(frame, -frame.width / 2, -frame.height / 2);
+    const {data} = context.getImageData(0, 0, input.width, input.height);
+    const pixels = new Uint8Array(input.width * input.height);
+    for (let i = 0, j = 0; i < pixels.length; i++, j += 4) {
+      pixels[i] = (77 * data[j] + 150 * data[j + 1] + 29 * data[j + 2]) >> 8;
+    }
+    const hits = pico.run_cascade(
+      {pixels, nrows: input.height, ncols: input.width, ldim: input.width},
+      detector,
+      {shiftfactor: 0.12, minsize: 20, maxsize: Math.min(input.width, input.height), scalefactor: 1.15},
+    );
+    return Math.max(0, ...pico.cluster_detections(hits, 0.2).map(hit => hit[3]));
+  }
+
+  function yieldToPage() {
+    return new Promise(resolve => {
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(resolve, {timeout: 250});
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
+  }
+
+  async function classifyFrame(detector, frame, input, shouldContinue) {
+    const scores = [];
+    for (const angle of ANGLES) {
+      await yieldToPage();
+      if (!shouldContinue()) return null;
+      scores.push({angle, score: faceScore(frame, input, angle, detector)});
+    }
+    scores.sort((a, b) => b.score - a.score);
+    const [best, next] = scores;
+    return best.score >= MIN_SCORE && best.score - next.score >= MIN_GAP ? best.angle : null;
+  }
+
+  function finishScan(session, angle = null) {
+    if (angle === null) {
+      session.status = labels.uncertain;
+    } else {
+      session.angle = angle;
+      session.status = angle === 0 ? labels.upright : labels.corrected;
+      applyRotation(session);
+    }
+    session.done = true;
+    updateMenu(session);
+  }
+
+  function resetScan(session) {
+    session.scanVersion++;
+    session.votes = [];
+    session.lastTime = null;
+    session.done = false;
+    session.status = labels.waiting;
+  }
+
+  function isAd(player) {
+    return player.matches(".ad-showing, .ad-interrupting");
+  }
+
+  function currentVideoId() {
+    if (location.pathname !== "/watch") return null;
+    const id = new URLSearchParams(location.search).get("v");
+    return /^[\w-]{11}$/.test(id ?? "") ? id : null;
+  }
+
+  function isCurrent(session, version) {
+    return active === session && session.scanVersion === version &&
+      currentVideoId() === session.id && session.video.isConnected &&
+      !document.hidden && !isAd(session.player);
+  }
+
+  async function sampleIfReady(session) {
+    const {video, player} = session;
+    if (session.done || (!autoEnabled && !session.deep) || session.busy || isAd(player) || video.paused || video.seeking ||
+        document.hidden ||
+        video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+    const scan = session.deep ? DEEP_SCAN : QUICK_SCAN;
+    const time = video.currentTime;
+    if (session.lastTime !== null && time < session.lastTime) {
+      resetScan(session);
+    }
+    if (session.lastTime !== null && time - session.lastTime < scan.spacing) return;
+
+    const version = session.scanVersion;
+    const shouldContinue = () => isCurrent(session, version);
+    session.busy = true;
+    session.lastTime = time;
+    session.status = labels.scanning;
+    updateMenu(session);
+    try {
+      await yieldToPage();
+      if (!shouldContinue() || video.paused || document.hidden) return;
+      const detector = loadDetector();
+      if (!shouldContinue()) return;
+      captureFrame(session.frame, video, scan.size);
+      session.lastTime = video.currentTime;
+      const angle = await classifyFrame(detector, session.frame, session.input, shouldContinue);
+      if (!shouldContinue()) return;
+      session.votes.push(angle);
+      const confirmed = session.votes.filter(vote => vote !== null);
+      if (new Set(confirmed).size > 1) {
+        finishScan(session);
+      } else if (confirmed.length >= scan.confirmations) {
+        finishScan(session, confirmed[0]);
+      } else if (session.votes.length >= scan.frames) {
+        finishScan(session);
+      }
+    } catch (error) {
+      if (!shouldContinue()) return;
+      session.done = true;
+      session.status = labels.unavailable;
+      updateMenu(session);
+      console.warn("[YouTube Auto Rotate] Detection unavailable:", error);
+    } finally {
+      session.busy = false;
+      if (!session.done && video.ended && shouldContinue()) finishScan(session);
+    }
+  }
+
+  function clearRotation(video) {
+    video.removeAttribute("data-yt-auto-rotate");
+    video.style.removeProperty("--yt-auto-rotate-angle");
+    video.style.removeProperty("--yt-auto-rotate-scale");
+  }
+
+  function applyRotation({player, video, angle}) {
+    const width = video.offsetWidth;
+    const height = video.offsetHeight;
+    if (!angle || !width || !height || !player.clientWidth || !player.clientHeight) {
+      clearRotation(video);
+      return;
+    }
+    const swapsAxes = Math.abs(angle) === 90;
+    const scale = Math.min(player.clientWidth / (swapsAxes ? height : width),
+      player.clientHeight / (swapsAxes ? width : height));
+    video.style.setProperty("--yt-auto-rotate-angle", `${angle}deg`);
+    video.style.setProperty("--yt-auto-rotate-scale", String(scale));
+    video.setAttribute("data-yt-auto-rotate", "");
+  }
+
+  function updateMenu(session) {
+    session.statusOutput.textContent = session.status;
+    session.autoToggle.textContent = autoEnabled ? labels.autoOn : labels.autoOff;
+    session.autoToggle.setAttribute("aria-pressed", String(autoEnabled));
+    session.menu.querySelector("summary").title = session.status;
+    for (const button of session.menu.querySelectorAll("button[data-angle]")) {
+      button.setAttribute("aria-pressed", String(Number(button.dataset.angle) === session.angle));
+    }
+  }
+
+  function chooseAngle(session, angle) {
+    session.scanVersion++;
+    session.angle = angle;
+    session.done = true;
+    session.status = labels.manual;
+    applyRotation(session);
+    updateMenu(session);
+  }
+
+  function buildMenu(session) {
+    const menu = document.createElement("details");
+    menu.className = "yt-auto-rotate-menu";
+    const summary = document.createElement("summary");
+    summary.textContent = `↻ ${labels.menu}`;
+    const panel = document.createElement("div");
+    const output = document.createElement("output");
+    output.setAttribute("aria-live", "polite");
+    panel.append(output);
+    for (const [title, angle] of [
+      [labels.left, -90], [labels.right, 90], [labels.flip, 180], [labels.original, 0],
+      [labels.retry, null],
+    ]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = title;
+      if (angle !== null) button.dataset.angle = String(angle);
+      button.addEventListener("click", () => {
+        if (angle !== null) {
+          chooseAngle(session, angle);
+        } else {
+          session.deep = true;
+          session.angle = 0;
+          resetScan(session);
+          applyRotation(session);
+          updateMenu(session);
+          sampleIfReady(session);
+        }
+      });
+      panel.append(button);
+    }
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.addEventListener("click", () => {
+      autoEnabled = !autoEnabled;
+      GM_setValue(AUTO_SETTING, autoEnabled);
+      session.deep = false;
+      if (!session.done) {
+        resetScan(session);
+        if (!autoEnabled) session.status = labels.manualMode;
+      }
+      updateMenu(session);
+    });
+    session.autoToggle = toggle;
+    panel.append(toggle);
+    menu.addEventListener("click", event => event.stopPropagation());
+    for (const name of ["keydown", "keypress", "keyup"]) {
+      menu.addEventListener(name, event => {
+        if (name === "keydown" && event.key === "Escape" && menu.open) {
+          menu.open = false;
+          summary.focus();
+        }
+        event.stopPropagation();
+      });
+    }
+    menu.append(summary, panel);
+    session.statusOutput = output;
+    return menu;
+  }
+
+  function beginSession(id, player, video) {
+    const input = document.createElement("canvas");
+    const session = {
+      id, player, video, input,
+      frame: document.createElement("canvas"),
+      angle: 0,
+      status: autoEnabled ? labels.waiting : labels.manualMode,
+      done: false,
+      deep: false,
+      busy: false,
+      scanVersion: 0,
+      votes: [],
+      lastTime: null,
+    };
+    session.menu = buildMenu(session);
+    session.resize = new ResizeObserver(() => applyRotation(session));
+    session.resize.observe(player);
+    session.resize.observe(video);
+    session.onSeek = () => {
+      if (!session.done && (autoEnabled || session.deep) && !isAd(player)) {
+        resetScan(session);
+        updateMenu(session);
+      }
+    };
+    session.onEnded = () => {
+      if (!isAd(player)) session.ended = true;
+      if (!session.done && (autoEnabled || session.deep) && !session.busy && !isAd(player)) {
+        finishScan(session);
+      }
+    };
+    session.onPlaying = () => {
+      if (session.ended) {
+        session.ended = false;
+        session.angle = 0;
+        session.deep = false;
+        resetScan(session);
+        if (!autoEnabled) session.status = labels.manualMode;
+        applyRotation(session);
+        updateMenu(session);
+      }
+      sampleIfReady(session);
+    };
+    video.addEventListener("playing", session.onPlaying);
+    video.addEventListener("seeking", session.onSeek);
+    video.addEventListener("ended", session.onEnded);
+    player.append(session.menu);
+    updateMenu(session);
+    applyRotation(session);
+    return session;
+  }
+
+  function endSession() {
+    if (!active) return;
+    active.resize.disconnect();
+    active.video.removeEventListener("playing", active.onPlaying);
+    active.video.removeEventListener("seeking", active.onSeek);
+    active.video.removeEventListener("ended", active.onEnded);
+    active.menu.remove();
+    clearRotation(active.video);
+    active = null;
+  }
+
+  function refresh() {
+    const id = currentVideoId();
+    if (!id) {
+      endSession();
+      return;
+    }
+    const watch = document.querySelector("ytd-watch-flexy[video-id]:not([hidden])");
+    const player = document.querySelector("#movie_player.html5-video-player");
+    const video = player?.querySelector("video.html5-main-video");
+    if (!video || (watch && watch.getAttribute("video-id") !== id)) {
+      endSession();
+      return;
+    }
+    if (!active || active.id !== id || active.video !== video || active.player !== player) {
+      endSession();
+      active = beginSession(id, player, video);
+    }
+    if (!active.menu.isConnected) player.append(active.menu);
+    sampleIfReady(active);
+  }
+
+  document.addEventListener("yt-navigate-finish", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("popstate", refresh);
+  window.setInterval(refresh, 200);
+  refresh();
+})();
