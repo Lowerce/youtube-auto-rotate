@@ -13,11 +13,15 @@ Install Tampermonkey in Chrome or Edge, then open the published `youtube-auto-ro
 ## 检测与隐私 · Detection and privacy
 
 - The download includes a face detector. Tampermonkey fetches its checksum-pinned model resource. Playback frames are processed in the browser and never uploaded by this script.
+- Automatic detection starts at 256 pixels on the long edge. For landscape frames, it can also check the upper center of each possible orientation at 480 pixels to find small faces. Later retries alternate between full frames at 384 and 256 pixels. Detection yields between short batches of work and samples at most 12 frames per scan.
+- In the browser console, enable verbose messages and filter for `[YouTube Auto Rotate]` to inspect sample times, sizes, scores, votes and detection time.
 - The script saves confirmed or manually selected orientations per video in Tampermonkey storage. Replays reuse the saved angle. **Rescan** clears the current video's saved angle and detects its orientation again.
 - With small faces, blank scenes, or conflicting directions, the script can leave the picture unchanged. Use the player's rotation menu in those cases.
 - The script targets desktop YouTube's ordinary `/watch` player. The separate Shorts interface and third-party embeds are outside its scope.
 
-模型权重由脚本管理器下载并校验，播放帧在浏览器内处理。每条视频的确认角度或手动角度保存在 Tampermonkey 本地存储中。重播会恢复角度，点击 **重新检测** 会清除当前视频保存的角度并重新判断。远景、空镜或方向证据冲突时，可使用播放器菜单手动转正。适用于桌面版 YouTube 普通播放页。
+模型权重由脚本管理器下载并校验，播放帧在浏览器内处理。开头几帧证据不足时，脚本会少量补采后续画面。每条视频的确认角度或手动角度保存在 Tampermonkey 本地存储中。重播会恢复角度，点击 **重新检测** 会清除当前视频保存的角度并重新判断。远景、空镜或方向证据冲突时，可使用播放器菜单手动转正。适用于桌面版 YouTube 普通播放页。
+
+自动检测先把长边缩到 256 像素。横屏画面方向不明时，脚本会在长边 480 像素的画面中，针对每个候选方向加密扫描上方中央区域，寻找较小的人脸。后续补采交替使用 384 和 256 像素的全画面。每轮最多分析 12 帧，计算分段执行。要排查漏判，在浏览器控制台开启详细日志，筛选 `[YouTube Auto Rotate]`，可查看取样时间、尺寸、是否局部扫描、四方向得分、投票、计算耗时和播放器累计掉帧数。
 
 ## 许可证与致谢 · License and credits
 

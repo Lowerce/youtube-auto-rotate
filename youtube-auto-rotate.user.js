@@ -2,7 +2,7 @@
 // @name         YouTube Auto Rotate
 // @name:zh-CN   YouTube 自动转正视频
 // @namespace    urn:userscript:youtube-auto-rotate
-// @version      0.2.2
+// @version      0.2.5
 // @description  Correct sideways YouTube videos with on-device face detection. Supports manual rotation during playback.
 // @description:zh-CN 在浏览器本地识别侧躺画面，自动转正，也可临时手动旋转。
 // @license      MIT
@@ -23,8 +23,13 @@
 
   const ANGLES = [0, 90, -90, 180];
   const QUICK_SCAN = {size: 256, spacing: 0.45, frames: 5, confirmations: 2};
+  const RETRY_OFFSETS = [5, 8, 10.4, 11.4, 15, 21];
+  const RETRY_CONFIRMATION_FRAMES = 3;
+  const RETRY_CONFIRMATION_SPACING = 0.16;
+  const RETRY_FRAME_LIMIT = 7;
   const DEEP_SCAN = {size: 384, spacing: 0.65, frames: 6, confirmations: 3};
   const MIN_SCORE = 5;
+  const FOCUSED_SCAN = {size: 480, minScore: 7};
   const MIN_GAP = 3;
   const AUTO_SETTING = "auto-detect";
   const ROTATION_KEY_PREFIX = "rotation-v2:";
@@ -41,6 +46,7 @@
     manualMode: "自动检测已关闭",
     waiting: "等待播放",
     scanning: "正在检测画面朝向…",
+    waitingForRetry: "等待后续画面…",
     manual: "已保存手动设置的方向",
     saved: "已应用上次保存的方向",
     corrected: "已自动转正",
@@ -59,6 +65,7 @@
     manualMode: "Auto-detection is off",
     waiting: "Waiting for playback",
     scanning: "Checking video orientation…",
+    waitingForRetry: "Waiting for later frames…",
     manual: "Manual orientation saved",
     saved: "Saved orientation applied",
     corrected: "Orientation corrected",
@@ -212,7 +219,7 @@ pico.unpack_cascade = function(bytes)
 	return classify_region;
 }
 
-pico.run_cascade = function(image, classify_region, params)
+pico.run_cascade = async function(image, classify_region, params, timing, shouldContinue)
 {
 	const pixels = image.pixels;
 	const nrows = image.nrows;
@@ -233,12 +240,25 @@ pico.run_cascade = function(image, classify_region, params)
 		const offset = (scale/2 + 1) >> 0;
 
 		for(let r=offset; r<=nrows-offset; r+=step)
+		{
+			// Keep each scan interruptible even when a single angle is expensive.
+			if (performance.now() - timing.start >= 5) {
+				endSlice(timing);
+				if (typeof globalThis.scheduler?.yield === "function") {
+					await globalThis.scheduler.yield();
+				} else {
+					await new Promise(resolve => setTimeout(resolve, 0));
+				}
+				if (!shouldContinue()) return null;
+				timing.start = performance.now();
+			}
 			for(let c=offset; c<=ncols-offset; c+=step)
 			{
 				const q = classify_region(r, c, scale, pixels, ldim);
 				if (q > 0.0)
 					detections.push([r, c, scale, q]);
 			}
+		}
 
 		scale = scale*scalefactor;
 	}
@@ -323,12 +343,21 @@ pico.cluster_detections = function(dets, iouthreshold)
     canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
   }
 
-  function faceScore(frame, input, angle, detector) {
+  function endSlice(timing) {
+    const duration = performance.now() - timing.start;
+    timing.total += duration;
+    timing.longest = Math.max(timing.longest, duration);
+  }
+
+  async function faceScore(frame, input, angle, detector, timing, shouldContinue, focused) {
     const swapsAxes = Math.abs(angle) === 90;
-    input.width = swapsAxes ? frame.height : frame.width;
-    input.height = swapsAxes ? frame.width : frame.height;
+    const width = swapsAxes ? frame.height : frame.width;
+    const height = swapsAxes ? frame.width : frame.height;
+    // Center the upper crop in each candidate orientation before scanning small faces.
+    input.width = focused ? Math.round(width * 0.72) : width;
+    input.height = focused ? Math.ceil(height * 0.36) : height;
     const context = input.getContext("2d", {willReadFrequently: true});
-    context.translate(input.width / 2, input.height / 2);
+    context.translate(input.width / 2, height / 2);
     context.rotate(angle * Math.PI / 180);
     context.drawImage(frame, -frame.width / 2, -frame.height / 2);
     const {data} = context.getImageData(0, 0, input.width, input.height);
@@ -336,11 +365,15 @@ pico.cluster_detections = function(dets, iouthreshold)
     for (let i = 0, j = 0; i < pixels.length; i++, j += 4) {
       pixels[i] = (77 * data[j] + 150 * data[j + 1] + 29 * data[j + 2]) >> 8;
     }
-    const hits = pico.run_cascade(
+    const hits = await pico.run_cascade(
       {pixels, nrows: input.height, ncols: input.width, ldim: input.width},
       detector,
-      {shiftfactor: 0.12, minsize: 20, maxsize: Math.min(input.width, input.height), scalefactor: 1.15},
+      focused
+        ? {shiftfactor: 0.045, minsize: 32, maxsize: 76, scalefactor: 1.15}
+        : {shiftfactor: 0.12, minsize: 20, maxsize: Math.min(input.width, input.height), scalefactor: 1.15},
+      timing, shouldContinue,
     );
+    if (!hits) return null;
     return Math.max(0, ...pico.cluster_detections(hits, 0.2).map(hit => hit[3]));
   }
 
@@ -354,19 +387,28 @@ pico.cluster_detections = function(dets, iouthreshold)
     });
   }
 
-  async function classifyFrame(detector, frame, input, shouldContinue) {
+  async function classifyFrame(detector, frame, input, shouldContinue, focused) {
     const scores = [];
+    const timing = {start: 0, total: 0, longest: 0};
     for (const angle of ANGLES) {
       await yieldToPage();
       if (!shouldContinue()) return null;
-      scores.push({angle, score: faceScore(frame, input, angle, detector)});
+      timing.start = performance.now();
+      const score = await faceScore(frame, input, angle, detector, timing, shouldContinue, focused);
+      if (score === null) return null;
+      endSlice(timing);
+      scores.push({angle, score});
     }
     scores.sort((a, b) => b.score - a.score);
     const [best, next] = scores;
-    return best.score >= MIN_SCORE && best.score - next.score >= MIN_GAP ? best.angle : null;
+    const gap = best.score - next.score;
+    const minScore = focused ? FOCUSED_SCAN.minScore : MIN_SCORE;
+    const angle = best.score >= minScore && gap >= MIN_GAP ? best.angle : null;
+    return {angle, scores, detectionMs: timing.total, longestSliceMs: timing.longest};
   }
 
   function finishScan(session, angle = null) {
+    console.debug("[YouTube Auto Rotate] result", JSON.stringify({angle, votes: session.votes}));
     if (angle === null) {
       session.status = labels.uncertain;
     } else {
@@ -383,6 +425,8 @@ pico.cluster_detections = function(dets, iouthreshold)
     session.scanVersion++;
     session.votes = [];
     session.lastTime = null;
+    session.firstSampleTime = null;
+    session.followUpsLeft = 0;
     session.done = false;
     session.status = labels.waiting;
   }
@@ -411,6 +455,24 @@ pico.cluster_detections = function(dets, iouthreshold)
       !document.hidden && !isAd(session.player);
   }
 
+  function nextRetryTime({firstSampleTime, lastTime}) {
+    const offset = RETRY_OFFSETS.find(seconds => firstSampleTime + seconds > lastTime);
+    return offset === undefined ? null : firstSampleTime + offset;
+  }
+
+  function samplePlan(session) {
+    if (session.deep) return DEEP_SCAN;
+    const count = session.votes.length;
+    if (count < 2) return QUICK_SCAN;
+    const {videoWidth, videoHeight} = session.video;
+    if (videoWidth >= FOCUSED_SCAN.size && videoWidth > videoHeight &&
+        (count < 4 || (count === 4 && session.followUpsLeft > 0))) {
+      return FOCUSED_SCAN;
+    }
+    if (count < QUICK_SCAN.frames) return DEEP_SCAN;
+    return (count - QUICK_SCAN.frames) % 2 === 0 ? DEEP_SCAN : QUICK_SCAN;
+  }
+
   async function sampleIfReady(session) {
     const {video, player} = session;
     if (session.done || (!autoEnabled && !session.deep) || session.busy || isAd(player) || video.paused || video.seeking ||
@@ -422,12 +484,18 @@ pico.cluster_detections = function(dets, iouthreshold)
     if (session.lastTime !== null && time < session.lastTime) {
       resetScan(session);
     }
-    if (session.lastTime !== null && time - session.lastTime < scan.spacing) return;
+    const retrying = !session.deep && session.votes.length >= scan.frames;
+    const confirming = session.followUpsLeft > 0;
+    const spacing = confirming ? RETRY_CONFIRMATION_SPACING : scan.spacing;
+    if (session.lastTime !== null && time - session.lastTime < spacing) return;
+    if (retrying && !confirming) {
+      const retryTime = nextRetryTime(session);
+      if (retryTime !== null && time < retryTime) return;
+    }
 
     const version = session.scanVersion;
-    const shouldContinue = () => isCurrent(session, version);
+    const shouldContinue = () => isCurrent(session, version) && !video.paused && !video.seeking;
     session.busy = true;
-    session.lastTime = time;
     session.status = labels.scanning;
     updateMenu(session);
     try {
@@ -435,18 +503,35 @@ pico.cluster_detections = function(dets, iouthreshold)
       if (!shouldContinue() || video.paused || document.hidden) return;
       const detector = loadDetector();
       if (!shouldContinue()) return;
-      captureFrame(session.frame, video, scan.size);
+      const plan = samplePlan(session);
+      const focused = plan === FOCUSED_SCAN;
+      captureFrame(session.frame, video, plan.size);
       session.lastTime = video.currentTime;
-      const angle = await classifyFrame(detector, session.frame, session.input, shouldContinue);
-      if (!shouldContinue()) return;
+      const result = await classifyFrame(detector, session.frame, session.input, shouldContinue, focused);
+      if (!result || !shouldContinue()) return;
+      const {angle, scores, detectionMs} = result;
+      console.debug("[YouTube Auto Rotate] sample", JSON.stringify({
+        time: session.lastTime, width: session.frame.width, height: session.frame.height,
+        focused, scores, angle, detectionMs, longestSliceMs: result.longestSliceMs,
+        droppedFrames: video.getVideoPlaybackQuality?.().droppedVideoFrames,
+      }));
+      session.firstSampleTime ??= session.lastTime;
       session.votes.push(angle);
+      if (confirming) session.followUpsLeft--;
+      if (!session.deep && angle !== null) session.followUpsLeft = RETRY_CONFIRMATION_FRAMES;
       const confirmed = session.votes.filter(vote => vote !== null);
       if (new Set(confirmed).size > 1) {
         finishScan(session);
       } else if (confirmed.length >= scan.confirmations) {
         finishScan(session, confirmed[0]);
       } else if (session.votes.length >= scan.frames) {
-        finishScan(session);
+        if (session.deep || session.votes.length >= scan.frames + RETRY_FRAME_LIMIT ||
+          (session.followUpsLeft === 0 && nextRetryTime(session) === null)) {
+          finishScan(session);
+        } else {
+          session.status = labels.waitingForRetry;
+          updateMenu(session);
+        }
       }
     } catch (error) {
       if (!shouldContinue()) return;
@@ -456,7 +541,7 @@ pico.cluster_detections = function(dets, iouthreshold)
       console.warn("[YouTube Auto Rotate] Detection unavailable:", error);
     } finally {
       session.busy = false;
-      if (!session.done && video.ended && shouldContinue()) finishScan(session);
+      if (!session.done && video.ended && isCurrent(session, version)) finishScan(session);
     }
   }
 
@@ -573,6 +658,8 @@ pico.cluster_detections = function(dets, iouthreshold)
       scanVersion: 0,
       votes: [],
       lastTime: null,
+      firstSampleTime: null,
+      followUpsLeft: 0,
     };
     restoreSavedAngle(session);
     session.menu = buildMenu(session);
