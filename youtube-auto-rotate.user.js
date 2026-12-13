@@ -2,7 +2,7 @@
 // @name         YouTube Auto Rotate
 // @name:zh-CN   YouTube 自动转正视频
 // @namespace    urn:userscript:youtube-auto-rotate
-// @version      0.2.5
+// @version      0.2.7
 // @description  Correct sideways YouTube videos with on-device face detection. Supports manual rotation during playback.
 // @description:zh-CN 在浏览器本地识别侧躺画面，自动转正，也可临时手动旋转。
 // @license      MIT
@@ -16,6 +16,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @resource     faceCascade https://raw.githubusercontent.com/nenadmarkus/pico/c2e81f9d23cc11d1a612fd21e4f9de0921a5d0d9/rnt/cascades/facefinder#sha256=d8014993e7298c7b1865d1f8b855d6dbf4ec5c808bf879e2091ab6837abf90cd
+// @resource     faceWeights https://cdn.jsdelivr.net/npm/local-tfjs-models@0.0.1/blazeface/google/group1-shard1of1#sha256=60b481ab6c19352673cdb21e02e639f90883db1393ac52d07c7ea4e1e11cb2cd
 // ==/UserScript==
 
 (() => {
@@ -28,8 +29,9 @@
   const RETRY_CONFIRMATION_SPACING = 0.16;
   const RETRY_FRAME_LIMIT = 7;
   const DEEP_SCAN = {size: 384, spacing: 0.65, frames: 6, confirmations: 3};
-  const MIN_SCORE = 5;
-  const FOCUSED_SCAN = {size: 480, minScore: 7};
+  const MIN_SCORE = 7;
+  const FOCUSED_SCAN = {size: 480};
+  const LANDMARK_SCAN = {size: 384};
   const MIN_GAP = 3;
   const AUTO_SETTING = "auto-detect";
   const ROTATION_KEY_PREFIX = "rotation-v2:";
@@ -336,6 +338,168 @@ pico.cluster_detections = function(dets, iouthreshold)
     return detectFace;
   }
 
+  // BlazeFace 128x128, small-face head only. Offsets in float32 units in
+  // local-tfjs-models@0.0.1/blazeface/google (weightsManifest order).
+  function prepareFaceNet(weights) {
+    function kernel(offset, inputs, outputs) {
+      const transposed = new Float32Array(inputs * outputs);
+      for (let i = 0; i < inputs; i++) {
+        for (let j = 0; j < outputs; j++) transposed[j * inputs + i] = weights[offset + i * outputs + j];
+      }
+      return transposed;
+    }
+    const layers = [
+      // output channels, depthwise kernel, pointwise kernel, bias, stride
+      [24, 78690, 11040, 11712, 1], [28, 78914, 11736, 12408, 1],
+      [32, 79130, 12436, 13332, 2], [36, 79382, 13364, 14516, 1],
+      [42, 79678, 14552, 16064, 1], [48, 80002, 16106, 18122, 2],
+      [56, 80388, 18170, 20858, 1], [64, 80820, 20914, 24498, 1],
+      [72, 81324, 24562, 29170, 1], [80, 81900, 29242, 35002, 1],
+      [88, 82548, 35082, 42122, 1],
+    ];
+    let channels = 24;
+    const blocks = layers.map(([out, depth, point, bias, stride]) => {
+      const block = {out, depth, matrix: kernel(point, channels, out), bias, stride};
+      channels = out;
+      return block;
+    });
+    return {weights, blocks, first: kernel(0, 75, 24), a: new Float32Array(64*64*28),
+      b: new Float32Array(64*64*28), patch: new Float32Array(88)};
+  }
+
+  function* inferFace(net, rgba) {
+    const {weights, blocks, first, patch} = net;
+    let src = net.a, dst = net.b;
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        let p = 0;
+        for (let i = 2*y - 1; i <= 2*y + 3; i++) {
+          for (let j = 2*x - 1; j <= 2*x + 3; j++) {
+            const index = (128*i + j) * 4;
+            const inside = i >= 0 && i < 128 && j >= 0 && j < 128;
+            for (let k = 0; k < 3; k++) patch[p++] = inside ? rgba[index+k] / 127.5 - 1 : 0;
+          }
+        }
+        for (let c = 0; c < 24; c++) {
+          let sum = weights[11016+c];
+          for (let k = 0; k < 75; k++) sum += patch[k] * first[75*c+k];
+          src[(64*y+x)*24+c] = Math.max(0, sum);
+        }
+      }
+      yield;
+    }
+    let size = 64, channels = 24;
+    for (const {out, depth, matrix, bias, stride} of blocks) {
+      const next = size / stride;
+      const row = size * channels;
+      for (let y = 0; y < next; y++) {
+        for (let x = 0; x < next; x++) {
+          const base = (y*size+x)*stride*channels;
+          patch.fill(0);
+          for (let i = 0; i < 3; i++) {
+            const iy = y*stride + i + stride - 2;
+            if (iy < 0 || iy >= size) continue;
+            for (let j = 0; j < 3; j++) {
+              const ix = x*stride + j + stride - 2;
+              if (ix < 0 || ix >= size) continue;
+              const offset = (iy*size+ix)*channels;
+              const filter = depth + (3*i+j)*channels;
+              for (let k = 0; k < channels; k++) patch[k] += src[offset+k]*weights[filter+k];
+            }
+          }
+          for (let c = 0; c < out; c++) {
+            let sum = weights[bias+c];
+            for (let k = 0; k < channels; k++) sum += patch[k]*matrix[c*channels+k];
+            if (c < channels) {
+              const idx = base+c;
+              sum += stride === 1 ? src[idx] : Math.max(src[idx], src[idx+channels],
+                src[idx+row], src[idx+row+channels]);
+            }
+            dst[(y*next+x)*out+c] = Math.max(0, sum);
+          }
+        }
+        yield;
+      }
+      [src, dst] = [dst, src];
+      size = next;
+      channels = out;
+    }
+    let logit = -Infinity, anchor = 0;
+    for (let i = 0; i < 512; i++) {
+      const start = (i >> 1)*88;
+      let score = weights[83444+(i%2)];
+      for (let c = 0; c < 88; c++) score += src[start+c]*weights[83268+2*c+i%2];
+      if (score > logit) { logit = score; anchor = i; }
+    }
+    const points = [];
+    for (let i = 0; i < 12; i++) {
+      const index = 16*(anchor%2)+i;
+      let value = weights[91096+index];
+      for (let c = 0; c < 88; c++) value += src[(anchor >> 1)*88+c]*weights[88280+32*c+index];
+      points.push(value);
+    }
+    return {score: 1 / (1 + Math.exp(-logit)), points};
+  }
+
+  let faceNet, netUnavailable = false;
+  function loadFaceNet() {
+    if (faceNet) return faceNet;
+    try {
+      const url = GM_getResourceURL("faceWeights", false);
+      const binary = atob(url.slice(url.indexOf(",") + 1));
+      if (binary.length !== 401768) throw new Error("Unexpected BlazeFace weights");
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+      faceNet = prepareFaceNet(new Float32Array(bytes.buffer));
+      return faceNet;
+    } catch (error) {
+      netUnavailable = true;
+      console.warn("[YouTube Auto Rotate] Using pico only", error);
+      return null;
+    }
+  }
+
+  async function scanLandmarks(frame, input, shouldContinue) {
+    const timing = {start: 0, total: 0, longest: 0};
+    const scores = [];
+    input.width = input.height = 128;
+    const ctx = input.getContext("2d", {willReadFrequently: true});
+    const side = Math.min(frame.width, frame.height);
+    for (const angle of ANGLES) {
+      await yieldToPage();
+      if (!shouldContinue()) return null;
+      timing.start = performance.now();
+      // Center a square near the upper third for portrait candidates.
+      const shift = Math.abs(angle) === 90 ? Math.sign(angle) * (frame.width - side) * 0.34 : 0;
+      ctx.setTransform(128/side, 0, 0, 128/side, 64, 64);
+      ctx.rotate(angle * Math.PI / 180);
+      ctx.drawImage(frame, -frame.width/2 + shift, -frame.height/2);
+      const iter = inferFace(faceNet, ctx.getImageData(0, 0, 128, 128).data);
+      let step;
+      while (!(step = iter.next()).done) {
+        if (performance.now() - timing.start < 4) continue;
+        endSlice(timing);
+        if (typeof globalThis.scheduler?.yield === "function") await globalThis.scheduler.yield();
+        else await new Promise(resolve => setTimeout(resolve, 0));
+        if (!shouldContinue()) return null;
+        timing.start = performance.now();
+      }
+      endSlice(timing);
+      const {score, points} = step.value;
+      const [, , width, height, lx, ly, rx, ry, , , , mouthY] = points;
+      const upright = rx-lx > width*0.17 && Math.abs(ly-ry) < (rx-lx)*0.8 &&
+        mouthY-(ly+ry)/2 > height*0.2;
+      scores.push({angle, score, upright});
+    }
+    scores.sort((a,b) => Number(b.upright) - Number(a.upright) || b.score - a.score);
+    const [best, next] = scores;
+    // A sideways face can still score highly. Compare only plausible upright poses.
+    const clear = !next.upright || best.score - next.score >= 0.15;
+    const threshold = best.angle === 180 ? 0.99 : 0.90;
+    const angle = best.upright && best.score >= threshold && clear ? best.angle : null;
+    return {angle, scores, detectionMs: timing.total, longestSliceMs: timing.longest};
+  }
+
   function captureFrame(canvas, video, size) {
     const scale = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
     canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
@@ -353,7 +517,7 @@ pico.cluster_detections = function(dets, iouthreshold)
     const swapsAxes = Math.abs(angle) === 90;
     const width = swapsAxes ? frame.height : frame.width;
     const height = swapsAxes ? frame.width : frame.height;
-    // Center the upper crop in each candidate orientation before scanning small faces.
+    // Position the crop in each candidate orientation before scanning small faces.
     input.width = focused ? Math.round(width * 0.72) : width;
     input.height = focused ? Math.ceil(height * 0.36) : height;
     const context = input.getContext("2d", {willReadFrequently: true});
@@ -402,8 +566,7 @@ pico.cluster_detections = function(dets, iouthreshold)
     scores.sort((a, b) => b.score - a.score);
     const [best, next] = scores;
     const gap = best.score - next.score;
-    const minScore = focused ? FOCUSED_SCAN.minScore : MIN_SCORE;
-    const angle = best.score >= minScore && gap >= MIN_GAP ? best.angle : null;
+    const angle = best.score >= MIN_SCORE && gap >= MIN_GAP ? best.angle : null;
     return {angle, scores, detectionMs: timing.total, longestSliceMs: timing.longest};
   }
 
@@ -424,6 +587,7 @@ pico.cluster_detections = function(dets, iouthreshold)
   function resetScan(session) {
     session.scanVersion++;
     session.votes = [];
+    session.landmarkCount = 0;
     session.lastTime = null;
     session.firstSampleTime = null;
     session.followUpsLeft = 0;
@@ -461,14 +625,19 @@ pico.cluster_detections = function(dets, iouthreshold)
   }
 
   function samplePlan(session) {
-    if (session.deep) return DEEP_SCAN;
     const count = session.votes.length;
+    // A missed first frame needs another detector. Reserve one attempt for
+    // a later pose instead of spending the entire budget on adjacent frames.
+    const start = session.votes[0] === null ? 1 : 2;
+    const retry = count >= QUICK_SCAN.frames && !session.followUpsLeft;
+    if (!netUnavailable && session.video.videoWidth > session.video.videoHeight &&
+        count >= start && (session.landmarkCount < 3 || (retry && session.landmarkCount === 3))) {
+      return LANDMARK_SCAN;
+    }
+    if (session.deep) return DEEP_SCAN;
     if (count < 2) return QUICK_SCAN;
     const {videoWidth, videoHeight} = session.video;
-    if (videoWidth >= FOCUSED_SCAN.size && videoWidth > videoHeight &&
-        (count < 4 || (count === 4 && session.followUpsLeft > 0))) {
-      return FOCUSED_SCAN;
-    }
+    if (videoWidth >= FOCUSED_SCAN.size && videoWidth > videoHeight && count < 6) return FOCUSED_SCAN;
     if (count < QUICK_SCAN.frames) return DEEP_SCAN;
     return (count - QUICK_SCAN.frames) % 2 === 0 ? DEEP_SCAN : QUICK_SCAN;
   }
@@ -481,6 +650,8 @@ pico.cluster_detections = function(dets, iouthreshold)
 
     const scan = session.deep ? DEEP_SCAN : QUICK_SCAN;
     const time = video.currentTime;
+    // Leave the first decoded frame to the player during startup.
+    if (time < 0.15) return;
     if (session.lastTime !== null && time < session.lastTime) {
       resetScan(session);
     }
@@ -501,24 +672,28 @@ pico.cluster_detections = function(dets, iouthreshold)
     try {
       await yieldToPage();
       if (!shouldContinue() || video.paused || document.hidden) return;
-      const detector = loadDetector();
-      if (!shouldContinue()) return;
-      const plan = samplePlan(session);
+      let plan = samplePlan(session);
+      if (plan === LANDMARK_SCAN && !loadFaceNet()) plan = FOCUSED_SCAN;
+      const landmarks = plan === LANDMARK_SCAN;
       const focused = plan === FOCUSED_SCAN;
       captureFrame(session.frame, video, plan.size);
       session.lastTime = video.currentTime;
-      const result = await classifyFrame(detector, session.frame, session.input, shouldContinue, focused);
+      const result = landmarks
+        ? await scanLandmarks(session.frame, session.input, shouldContinue)
+        : await classifyFrame(loadDetector(), session.frame, session.input, shouldContinue, focused);
       if (!result || !shouldContinue()) return;
       const {angle, scores, detectionMs} = result;
       console.debug("[YouTube Auto Rotate] sample", JSON.stringify({
-        time: session.lastTime, width: session.frame.width, height: session.frame.height,
-        focused, scores, angle, detectionMs, longestSliceMs: result.longestSliceMs,
+        sample: session.votes.length + 1, time: session.lastTime, width: session.frame.width, height: session.frame.height,
+        detector: landmarks ? "blazeface" : "pico", focused, scores, angle,
+        detectionMs, longestSliceMs: result.longestSliceMs,
         droppedFrames: video.getVideoPlaybackQuality?.().droppedVideoFrames,
       }));
       session.firstSampleTime ??= session.lastTime;
       session.votes.push(angle);
       if (confirming) session.followUpsLeft--;
       if (!session.deep && angle !== null) session.followUpsLeft = RETRY_CONFIRMATION_FRAMES;
+      if (landmarks) session.landmarkCount++;
       const confirmed = session.votes.filter(vote => vote !== null);
       if (new Set(confirmed).size > 1) {
         finishScan(session);
@@ -657,6 +832,7 @@ pico.cluster_detections = function(dets, iouthreshold)
       busy: false,
       scanVersion: 0,
       votes: [],
+      landmarkCount: 0,
       lastTime: null,
       firstSampleTime: null,
       followUpsLeft: 0,
@@ -668,6 +844,9 @@ pico.cluster_detections = function(dets, iouthreshold)
     session.resize.observe(video);
     session.onSeek = () => {
       if (!session.done && (autoEnabled || session.deep) && !isAd(player)) {
+        console.debug("[YouTube Auto Rotate] seek reset", JSON.stringify({
+          from: session.lastTime, to: video.currentTime, samples: session.votes.length,
+        }));
         resetScan(session);
         updateMenu(session);
       }
