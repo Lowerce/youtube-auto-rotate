@@ -1,8 +1,8 @@
 # YouTube Auto Rotate · YouTube 自动转正视频
 
-Automatically corrects sideways videos on standard YouTube watch pages. The script compares the direction of faces across a few playback frames, then rotates the picture when the evidence agrees. Open **↻ Rotate** in the top-left corner of the player to rotate manually, run an in-depth scan, or turn automatic detection off.
+Automatically corrects sideways videos on standard YouTube watch pages. The script compares the direction of faces across a few playback frames, then rotates the picture when the evidence agrees. Open **↻ Rotate** in the top-left corner of the player to rotate manually, rescan, or turn automatic detection off.
 
-自动识别 YouTube 普通播放页里的侧躺画面。多帧的人脸方向一致时，脚本会旋转画面。点击播放器左上角的 **↻ 转正**，可以手动旋转、深度检测当前视频，或关闭自动检测。
+自动识别 YouTube 普通播放页里的侧躺画面。多帧的人脸方向一致时，脚本会旋转画面。点击播放器左上角的 **↻ 转正**，可以手动旋转、重新检测，或关闭自动检测。
 
 ## 安装和使用 · Installation
 
@@ -13,11 +13,11 @@ Install Tampermonkey in Chrome or Edge, then open the published `youtube-auto-ro
 ## 检测与隐私 · Detection and privacy
 
 - The download includes a face detector. Tampermonkey fetches its checksum-pinned model resource. Playback frames are processed in the browser and never uploaded by this script.
-- Orientation is detected again on each playback. Only the automatic detection preference is saved.
+- The script saves confirmed or manually selected orientations per video in Tampermonkey storage. Replays reuse the saved angle. **Rescan** clears the current video's saved angle and detects its orientation again.
 - With small faces, blank scenes, or conflicting directions, the script can leave the picture unchanged. Use the player's rotation menu in those cases.
 - The script targets desktop YouTube's ordinary `/watch` player. The separate Shorts interface and third-party embeds are outside its scope.
 
-模型权重由脚本管理器下载并校验，播放帧在浏览器内处理。每次播放重新判断方向，只保存自动检测开关。远景、空镜或方向证据冲突时，可使用播放器菜单手动转正。适用于桌面版 YouTube 普通播放页。
+模型权重由脚本管理器下载并校验，播放帧在浏览器内处理。每条视频的确认角度或手动角度保存在 Tampermonkey 本地存储中。重播会恢复角度，点击 **重新检测** 会清除当前视频保存的角度并重新判断。远景、空镜或方向证据冲突时，可使用播放器菜单手动转正。适用于桌面版 YouTube 普通播放页。
 
 ## 许可证与致谢 · License and credits
 

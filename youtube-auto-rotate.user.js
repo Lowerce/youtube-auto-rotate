@@ -2,7 +2,7 @@
 // @name         YouTube Auto Rotate
 // @name:zh-CN   YouTube 自动转正视频
 // @namespace    urn:userscript:youtube-auto-rotate
-// @version      0.2.1
+// @version      0.2.2
 // @description  Correct sideways YouTube videos with on-device face detection. Supports manual rotation during playback.
 // @description:zh-CN 在浏览器本地识别侧躺画面，自动转正，也可临时手动旋转。
 // @license      MIT
@@ -14,6 +14,7 @@
 // @grant        GM_getResourceURL
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
 // @resource     faceCascade https://raw.githubusercontent.com/nenadmarkus/pico/c2e81f9d23cc11d1a612fd21e4f9de0921a5d0d9/rnt/cascades/facefinder#sha256=d8014993e7298c7b1865d1f8b855d6dbf4ec5c808bf879e2091ab6837abf90cd
 // ==/UserScript==
 
@@ -26,6 +27,7 @@
   const MIN_SCORE = 5;
   const MIN_GAP = 3;
   const AUTO_SETTING = "auto-detect";
+  const ROTATION_KEY_PREFIX = "rotation-v2:";
   let autoEnabled = GM_getValue(AUTO_SETTING, true);
   const labels = /^zh\b/i.test(navigator.language) ? {
     menu: "转正",
@@ -33,16 +35,17 @@
     right: "向右转 90°",
     flip: "旋转 180°",
     original: "原始方向",
-    retry: "深度检测当前视频",
+    retry: "重新检测",
     autoOn: "自动检测：开",
     autoOff: "自动检测：关",
     manualMode: "自动检测已关闭",
     waiting: "等待播放",
     scanning: "正在检测画面朝向…",
-    manual: "已手动设置方向",
+    manual: "已保存手动设置的方向",
+    saved: "已应用上次保存的方向",
     corrected: "已自动转正",
     upright: "画面已正立",
-    uncertain: "未确定朝向，可手动旋转或深度检测",
+    uncertain: "未确定朝向，可手动旋转或重新检测",
     unavailable: "自动检测不可用，可手动旋转",
   } : {
     menu: "Rotate",
@@ -50,16 +53,17 @@
     right: "Rotate right 90°",
     flip: "Rotate 180°",
     original: "Original orientation",
-    retry: "Scan this video in depth",
+    retry: "Rescan",
     autoOn: "Auto-detection: on",
     autoOff: "Auto-detection: off",
     manualMode: "Auto-detection is off",
     waiting: "Waiting for playback",
     scanning: "Checking video orientation…",
-    manual: "Orientation set for this playback",
+    manual: "Manual orientation saved",
+    saved: "Saved orientation applied",
     corrected: "Orientation corrected",
     upright: "Video is already upright",
-    uncertain: "Orientation unclear. Rotate manually or run an in-depth scan.",
+    uncertain: "Orientation unclear. Rotate manually or rescan.",
     unavailable: "Auto-detection unavailable. You can rotate manually.",
   };
 
@@ -367,6 +371,7 @@ pico.cluster_detections = function(dets, iouthreshold)
       session.status = labels.uncertain;
     } else {
       session.angle = angle;
+      GM_setValue(session.rotationKey, angle);
       session.status = angle === 0 ? labels.upright : labels.corrected;
       applyRotation(session);
     }
@@ -380,6 +385,14 @@ pico.cluster_detections = function(dets, iouthreshold)
     session.lastTime = null;
     session.done = false;
     session.status = labels.waiting;
+  }
+
+  function restoreSavedAngle(session) {
+    const angle = GM_getValue(session.rotationKey, null);
+    session.done = ANGLES.includes(angle);
+    session.angle = session.done ? angle : 0;
+    session.status = session.done ? labels.saved :
+      (autoEnabled ? labels.waiting : labels.manualMode);
   }
 
   function isAd(player) {
@@ -483,6 +496,7 @@ pico.cluster_detections = function(dets, iouthreshold)
     session.angle = angle;
     session.done = true;
     session.status = labels.manual;
+    GM_setValue(session.rotationKey, angle);
     applyRotation(session);
     updateMenu(session);
   }
@@ -508,6 +522,7 @@ pico.cluster_detections = function(dets, iouthreshold)
         if (angle !== null) {
           chooseAngle(session, angle);
         } else {
+          GM_deleteValue(session.rotationKey);
           session.deep = true;
           session.angle = 0;
           resetScan(session);
@@ -551,16 +566,15 @@ pico.cluster_detections = function(dets, iouthreshold)
     const input = document.createElement("canvas");
     const session = {
       id, player, video, input,
+      rotationKey: ROTATION_KEY_PREFIX + id,
       frame: document.createElement("canvas"),
-      angle: 0,
-      status: autoEnabled ? labels.waiting : labels.manualMode,
-      done: false,
       deep: false,
       busy: false,
       scanVersion: 0,
       votes: [],
       lastTime: null,
     };
+    restoreSavedAngle(session);
     session.menu = buildMenu(session);
     session.resize = new ResizeObserver(() => applyRotation(session));
     session.resize.observe(player);
@@ -580,10 +594,9 @@ pico.cluster_detections = function(dets, iouthreshold)
     session.onPlaying = () => {
       if (session.ended) {
         session.ended = false;
-        session.angle = 0;
         session.deep = false;
         resetScan(session);
-        if (!autoEnabled) session.status = labels.manualMode;
+        restoreSavedAngle(session);
         applyRotation(session);
         updateMenu(session);
       }
